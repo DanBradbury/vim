@@ -354,6 +354,28 @@ jobs:
               nmake -nologo -f Make_mvc.mak VIMPROG=..\..\src\vim || exit 1
             )
 
+      # Keep the normal test run on the system ConPTY.
+      - name: Test app-local ConPTY
+        if: matrix.ttytype == 'conpty'
+        shell: cmd
+        timeout-minutes: 5
+        run: |
+          set "VER=1.24.260710001"
+          set "PKG=microsoft.windows.console.conpty"
+          set "SHA256=175640566a3b59c4b132070ee96c2c77e5ab7edd2e92732a5eb3610bbf63d90e"
+          curl.exe -fL --retry 2 https://api.nuget.org/v3-flatcontainer/%PKG%/%VER%/%PKG%.%VER%.nupkg -o conpty.zip || exit 1
+          certutil -hashfile conpty.zip SHA256 | findstr /i %SHA256% > nul || exit 1
+          "C:\Program Files\7-Zip\7z.exe" e conpty.zip -osrc -y ^
+            runtimes/win-x64/native/conpty.dll build/native/runtimes/x64/OpenConsole.exe || exit 1
+
+          call "%VCVARSALL%" %VCARCH% || exit 1
+          cd src\testdir || exit 1
+          set "TEST_FILTER=Test_terminal_conpty_local"
+          nmake -nologo -f Make_mvc.mak VIMPROG=..\vim test_terminal || exit 1
+          rem A skipped test also gets an "Executed" line.
+          findstr /b /c:"SKIPPED " messages && exit 1
+          findstr /b /c:"Executed %TEST_FILTER%()" messages > nul || exit 1
+
       - name: Upload failed test artifacts
         if: ${{ !cancelled() }}
         uses: ./.github/actions/test_artifacts

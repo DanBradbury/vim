@@ -316,11 +316,13 @@ endfunc
 
 func Get_cat_123_cmd()
   if has('win32')
+    " Clear after setting the color: newer ConPTY versions repaint the
+    " screen with spaces for the color command.
     if !has('conpty')
-      return 'cmd /D /c "cls && color 2 && echo 123"'
+      return 'cmd /D /c "color 2 && cls && echo 123"'
     else
       " When clearing twice, extra sequence is not output.
-      return 'cmd /D /c "cls && cls && color 2 && echo 123"'
+      return 'cmd /D /c "color 2 && cls && cls && echo 123"'
     endif
   else
     call writefile(["\<Esc>[32m123"], 'Xtext')
@@ -596,6 +598,41 @@ func Test_terminal_dumpdiff_size()
   call assert_match('Test_popup_command_01.dump', getline(31))
   call assert_equal(repeat('+', 75), getline(30))
   quit
+endfunc
+
+" Run with Microsoft's optional ConPTY package installed beside Vim.
+func Test_terminal_conpty_local()
+  CheckMSWindows
+  let dir = fnamemodify(v:progpath, ':h')
+  if !filereadable(dir .. '/conpty.dll')
+        \ || (!filereadable(dir .. '/OpenConsole.exe')
+        \     && empty(glob(dir .. '/*/OpenConsole.exe')))
+    throw 'Skipped: no app-local ConPTY package'
+  endif
+  CheckPowerShell
+
+  " The DLL can be loaded even when creation falls back to the system
+  " console.  Check the newest host in case an earlier one is still exiting.
+  let ps = executable('powershell') ? 'powershell' : 'pwsh'
+  let query = "Get-CimInstance Win32_Process -Filter 'ParentProcessId=%d'"
+        \ .. " | Where-Object { $_.Name -in 'OpenConsole.exe','conhost.exe' }"
+        \ .. ' | Sort-Object CreationDate -Descending'
+        \ .. ' | Select-Object -First 1 -ExpandProperty Name'
+  let cmd = [ps, '-NoProfile', '-NonInteractive', '-Command',
+        \ printf(query, getpid())]
+  let buf = term_start(cmd, #{tty_type: 'conpty', hidden: 1})
+  try
+    " PowerShell and the first CIM query can take a while on a busy runner.
+    if WaitForAssert({-> assert_equal('finished', term_getstatus(buf))}, 30000)
+      return
+    endif
+    " The job can finish before the last output reaches the buffer.
+    call term_wait(buf)
+    let host = trim(join(getbufline(buf, 1, '$')))
+    call assert_match('\c^OpenConsole\.exe$', host)
+  finally
+    exe 'bwipe! ' .. buf
+  endtry
 endfunc
 
 func Test_terminal_size()

@@ -1,4 +1,4 @@
-*terminal.txt*	For Vim version 9.2.  Last change: 2026 Dec 15
+*terminal.txt*	For Vim version 9.2.  Last change: 2026 Dec 17
 
 
 		  VIM REFERENCE MANUAL	  by Bram Moolenaar
@@ -497,6 +497,19 @@ Windows' built-in support for hosting terminal applications, "ConPTY".  When
 ConPTY is in use, there may be rendering artifacts regarding ambiguous-width
 characters.  If you encounter any such issues, install "winpty".  ConPTY
 support is considered stable with the first release of Windows 11.
+
+On systems that support ConPTY you can install a newer version from
+https://www.nuget.org/packages/Microsoft.Windows.Console.ConPTY
+
+Put conpty.dll for Vim's architecture next to vim.exe or gvim.exe.  Use
+OpenConsole.exe for the system's architecture from the same package.  Put it
+next to conpty.dll or in the corresponding x64, arm64 or x86 subdirectory.
+Restart Vim after installing or replacing these files.
+
+When Vim uses ConPTY, it tries the local DLL first.  If Vim cannot load the
+DLL, find the required functions or create the console, it falls back to the
+system ConPTY.  This does not change how Vim chooses between ConPTY and
+winpty.  See |'termwintype'|.
 
 Environment variables are used to pass information to the running job:
     VIM_SERVERNAME	v:servername

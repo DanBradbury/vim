@@ -83,6 +83,14 @@ typedef struct _DYN_STARTUPINFOEXW
     STARTUPINFOW StartupInfo;
     LPPROC_THREAD_ATTRIBUTE_LIST lpAttributeList;
 } DYN_STARTUPINFOEXW, *PDYN_STARTUPINFOEXW;
+
+// A console must be resized and closed by the same module that created it.
+typedef struct
+{
+    HRESULT (WINAPI *create)(COORD, HANDLE, HANDLE, DWORD, HPCON *);
+    HRESULT (WINAPI *resize)(HPCON, COORD);
+    void    (WINAPI *close)(HPCON);
+} conpty_api_T;
 #endif
 
 // typedef term_T in structs.h
@@ -121,6 +129,7 @@ struct terminal_S {
     void	*tl_winpty;
 
     HPCON	tl_conpty;
+    conpty_api_T *tl_conpty_api;
     DYN_STARTUPINFOEXW tl_siex;	// Structure that always needs to be hold
 
     FILE	*tl_out_fd;
@@ -186,6 +195,7 @@ static term_T *in_terminal_loop = NULL;
 #ifdef MSWIN
 static BOOL has_winpty = FALSE;
 static BOOL has_conpty = FALSE;
+static void term_free_conpty(term_T *term);
 #endif
 
 #define MAX_ROW 999999	    // used for tl_dirty_row_end to update all rows
@@ -7305,9 +7315,7 @@ term_getjob(term_T *term)
 ///////////////////////////////////////
 // 2. MS-Windows implementation.
 
-HRESULT (WINAPI *pCreatePseudoConsole)(COORD, HANDLE, HANDLE, DWORD, HPCON*);
-HRESULT (WINAPI *pResizePseudoConsole)(HPCON, COORD);
-HRESULT (WINAPI *pClosePseudoConsole)(HPCON);
+static conpty_api_T system_conpty;
 BOOL (WINAPI *pInitializeProcThreadAttributeList)(LPPROC_THREAD_ATTRIBUTE_LIST, DWORD, DWORD, PSIZE_T);
 BOOL (WINAPI *pUpdateProcThreadAttribute)(LPPROC_THREAD_ATTRIBUTE_LIST, DWORD, DWORD_PTR, PVOID, SIZE_T, PVOID, PSIZE_T);
 void (WINAPI *pDeleteProcThreadAttributeList)(LPPROC_THREAD_ATTRIBUTE_LIST);
@@ -7323,9 +7331,9 @@ dyn_conpty_init(int verbose)
 	FARPROC	*ptr;
     } conpty_entry[] =
     {
-	{"CreatePseudoConsole", (FARPROC*)&pCreatePseudoConsole},
-	{"ResizePseudoConsole", (FARPROC*)&pResizePseudoConsole},
-	{"ClosePseudoConsole", (FARPROC*)&pClosePseudoConsole},
+	{"CreatePseudoConsole", (FARPROC*)&system_conpty.create},
+	{"ResizePseudoConsole", (FARPROC*)&system_conpty.resize},
+	{"ClosePseudoConsole", (FARPROC*)&system_conpty.close},
 	{"InitializeProcThreadAttributeList",
 				(FARPROC*)&pInitializeProcThreadAttributeList},
 	{"UpdateProcThreadAttribute",
@@ -7363,6 +7371,47 @@ dyn_conpty_init(int verbose)
     return OK;
 }
 
+// Look for Microsoft's redistributable ConPTY only beside the executable.
+// Keep a successfully loaded module for the lifetime of the process.
+    static conpty_api_T *
+get_local_conpty(void)
+{
+    static const WCHAR	name[] = L"conpty.dll";
+    static conpty_api_T	api;
+    static bool		checked = false;
+    WCHAR		path[MAXPATHL];
+    WCHAR		*tail;
+    DWORD		len;
+    HMODULE		dll;
+
+    if (checked)
+	return api.create == NULL ? NULL : &api;
+    checked = true;
+
+    len = GetModuleFileNameW(NULL, path, ARRAY_LENGTH(path));
+    if (len == 0 || len >= ARRAY_LENGTH(path))
+	return NULL;
+    tail = wcsrchr(path, L'\\');
+    if (tail == NULL || tail - path + ARRAY_LENGTH(name) >= ARRAY_LENGTH(path))
+	return NULL;
+    wcscpy(tail + 1, name);
+    dll = LoadLibraryExW(path, NULL,
+		LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (dll == NULL)
+	return NULL;
+
+    *(FARPROC *)&api.create = GetProcAddress(dll, "ConptyCreatePseudoConsole");
+    *(FARPROC *)&api.resize = GetProcAddress(dll, "ConptyResizePseudoConsole");
+    *(FARPROC *)&api.close = GetProcAddress(dll, "ConptyClosePseudoConsole");
+    if (api.create == NULL || api.resize == NULL || api.close == NULL)
+    {
+	FreeLibrary(dll);
+	CLEAR_FIELD(api);
+	return NULL;
+    }
+    return &api;
+}
+
     static int
 conpty_term_and_job_init(
 	term_T	    *term,
@@ -7380,7 +7429,8 @@ conpty_term_and_job_init(
     HANDLE	    jo = NULL;
     garray_T	    ga_cmd, ga_env;
     char_u	    *cmd = NULL;
-    HRESULT	    hr;
+    HPCON	    conpty;
+    conpty_api_T    *api;
     COORD	    consize;
     SIZE_T	    breq;
     PROCESS_INFORMATION proc_info;
@@ -7444,10 +7494,16 @@ conpty_term_and_job_init(
 
     consize.X = term->tl_cols;
     consize.Y = term->tl_rows;
-    hr = pCreatePseudoConsole(consize, i_theirs, o_theirs, 0,
-							     &term->tl_conpty);
-    if (FAILED(hr))
-	goto failed;
+    api = get_local_conpty();
+    if (api == NULL
+	    || FAILED(api->create(consize, i_theirs, o_theirs, 0, &conpty)))
+    {
+	api = &system_conpty;
+	if (FAILED(api->create(consize, i_theirs, o_theirs, 0, &conpty)))
+	    goto failed;
+    }
+    term->tl_conpty = conpty;
+    term->tl_conpty_api = api;
 
     term->tl_siex.StartupInfo.cb = sizeof(term->tl_siex);
 
@@ -7602,12 +7658,6 @@ failed:
     if (jo != NULL)
 	CloseHandle(jo);
 
-    if (term->tl_siex.lpAttributeList != NULL)
-    {
-	pDeleteProcThreadAttributeList(term->tl_siex.lpAttributeList);
-	vim_free(term->tl_siex.lpAttributeList);
-    }
-    term->tl_siex.lpAttributeList = NULL;
     if (o_theirs != NULL)
 	CloseHandle(o_theirs);
     if (o_ours != NULL)
@@ -7616,9 +7666,7 @@ failed:
 	CloseHandle(i_ours);
     if (i_theirs != NULL)
 	CloseHandle(i_theirs);
-    if (term->tl_conpty != NULL)
-	pClosePseudoConsole(term->tl_conpty);
-    term->tl_conpty = NULL;
+    term_free_conpty(term);
     // Propagate errors that occur in CreateProcess
     if (errmsg)
 	semsg("CreateProcess failed: %s", errmsg);
@@ -7632,7 +7680,7 @@ conpty_term_report_winsize(term_T *term, int rows, int cols)
 
     consize.X = cols;
     consize.Y = rows;
-    pResizePseudoConsole(term->tl_conpty, consize);
+    term->tl_conpty_api->resize(term->tl_conpty, consize);
 }
 
     static void
@@ -7645,7 +7693,7 @@ term_free_conpty(term_T *term)
     }
     term->tl_siex.lpAttributeList = NULL;
     if (term->tl_conpty != NULL)
-	pClosePseudoConsole(term->tl_conpty);
+	term->tl_conpty_api->close(term->tl_conpty);
     term->tl_conpty = NULL;
 }
 
